@@ -1,0 +1,351 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Serverless AWS Medallion ETL Pipeline - Bronze, Silver, Gold using S3, Lambda, Glue, Athena, SNS, and Step Functions.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: medallion-etl
+  Environment:
+    Type: String
+    Default: dev
+  NotificationEmail:
+    Type: String
+    Description: Email address for SNS pipeline alerts
+  DataBucketName:
+    Type: String
+    Default: ''
+    Description: Optional globally unique bucket name. Leave empty to auto-generate.
+
+Conditions:
+  UseProvidedBucketName: !Not [!Equals [!Ref DataBucketName, '']]
+
+Resources:
+  DataLakeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !If
+        - UseProvidedBucketName
+        - !Ref DataBucketName
+        - !Sub '${ProjectName}-${Environment}-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  PipelineTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alerts'
+
+  PipelineTopicSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref PipelineTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub '${ProjectName}_${Environment}_db'
+        Description: Data catalog for medallion ETL pipeline
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LambdaS3SnsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt DataLakeBucket.Arn
+                  - !Sub '${DataLakeBucket.Arn}/*'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref PipelineTopic
+
+  DataQualityLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-data-quality-check'
+      Runtime: python3.11
+      Handler: app.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 120
+      MemorySize: 256
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref PipelineTopic
+          REQUIRED_COLUMNS: 'order_id,customer_id,product_id,quantity,price,order_date'
+      Code:
+        ZipFile: |
+          import csv, json, os, boto3
+          from io import StringIO
+          s3 = boto3.client('s3')
+          sns = boto3.client('sns')
+          REQUIRED_COLUMNS = [c.strip() for c in os.environ.get('REQUIRED_COLUMNS','').split(',') if c.strip()]
+          SNS_TOPIC_ARN = os.environ.get('SNS_TOPIC_ARN')
+          def publish(message):
+              if SNS_TOPIC_ARN:
+                  sns.publish(TopicArn=SNS_TOPIC_ARN, Subject='ETL Data Quality Alert', Message=message)
+          def lambda_handler(event, context):
+              bucket = event.get('bucket')
+              key = event.get('key')
+              if not bucket or not key:
+                  raise ValueError('bucket and key are required in event')
+              obj = s3.get_object(Bucket=bucket, Key=key)
+              body = obj['Body'].read().decode('utf-8')
+              if len(body.strip()) == 0:
+                  msg = f'Data quality failed: empty file s3://{bucket}/{key}'
+                  publish(msg)
+                  raise ValueError(msg)
+              reader = csv.DictReader(StringIO(body))
+              headers = reader.fieldnames or []
+              missing = [c for c in REQUIRED_COLUMNS if c not in headers]
+              if missing:
+                  msg = f'Data quality failed: missing columns {missing} in s3://{bucket}/{key}'
+                  publish(msg)
+                  raise ValueError(msg)
+              row_count = 0
+              invalid_rows = 0
+              critical_cols = ['order_id','customer_id','order_date']
+              for row in reader:
+                  row_count += 1
+                  if any(row.get(c) in [None, ''] for c in critical_cols):
+                      invalid_rows += 1
+              if row_count == 0:
+                  msg = f'Data quality failed: no records in s3://{bucket}/{key}'
+                  publish(msg)
+                  raise ValueError(msg)
+              if invalid_rows > 0:
+                  msg = f'Data quality failed: {invalid_rows} invalid rows found in s3://{bucket}/{key}'
+                  publish(msg)
+                  raise ValueError(msg)
+              return {'status':'PASSED','bucket':bucket,'key':key,'row_count':row_count}
+
+  GlueServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-glue-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: GlueS3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt DataLakeBucket.Arn
+                  - !Sub '${DataLakeBucket.Arn}/*'
+
+  SilverGlueJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-bronze-to-silver'
+      Role: !GetAtt GlueServiceRole.Arn
+      GlueVersion: '4.0'
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Command:
+        Name: glueetl
+        PythonVersion: '3'
+        ScriptLocation: !Sub 's3://${DataLakeBucket}/scripts/bronze_to_silver.py'
+      DefaultArguments:
+        '--job-language': python
+        '--enable-metrics': 'true'
+        '--enable-continuous-cloudwatch-log': 'true'
+        '--TempDir': !Sub 's3://${DataLakeBucket}/logs/temp/'
+
+  GoldGlueJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-silver-to-gold'
+      Role: !GetAtt GlueServiceRole.Arn
+      GlueVersion: '4.0'
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Command:
+        Name: glueetl
+        PythonVersion: '3'
+        ScriptLocation: !Sub 's3://${DataLakeBucket}/scripts/silver_to_gold.py'
+      DefaultArguments:
+        '--job-language': python
+        '--enable-metrics': 'true'
+        '--enable-continuous-cloudwatch-log': 'true'
+        '--TempDir': !Sub 's3://${DataLakeBucket}/logs/temp/'
+
+  GoldCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-gold-crawler'
+      Role: !GetAtt GlueServiceRole.Arn
+      DatabaseName: !Ref GlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub 's3://${DataLakeBucket}/gold/aggregated/'
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-sfn-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionsPipelineAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt DataQualityLambda.Arn
+              - Effect: Allow
+                Action:
+                  - glue:StartJobRun
+                  - glue:GetJobRun
+                  - glue:GetJobRuns
+                  - glue:BatchStopJobRun
+                  - glue:StartCrawler
+                  - glue:GetCrawler
+                Resource: '*'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref PipelineTopic
+
+  PipelineStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${ProjectName}-${Environment}-pipeline'
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionSubstitutions:
+        DataQualityLambdaArn: !GetAtt DataQualityLambda.Arn
+        SilverGlueJobName: !Ref SilverGlueJob
+        GoldGlueJobName: !Ref GoldGlueJob
+        GoldCrawlerName: !Ref GoldCrawler
+        PipelineTopicArn: !Ref PipelineTopic
+      DefinitionString: !Sub |
+        {
+          "Comment": "Serverless Medallion ETL Pipeline",
+          "StartAt": "ValidateRawFile",
+          "States": {
+            "ValidateRawFile": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${DataQualityLambdaArn}",
+                "Payload.$": "$"
+              },
+              "ResultPath": "$.validation",
+              "Next": "BronzeToSilver",
+              "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "NotifyFailure"}]
+            },
+            "BronzeToSilver": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "${SilverGlueJobName}",
+                "Arguments": {
+                  "--SOURCE_BUCKET.$": "$.bucket",
+                  "--SOURCE_KEY.$": "$.key",
+                  "--TARGET_BUCKET.$": "$.bucket"
+                }
+              },
+              "Next": "SilverToGold",
+              "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "NotifyFailure"}]
+            },
+            "SilverToGold": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "${GoldGlueJobName}",
+                "Arguments": {
+                  "--SOURCE_BUCKET.$": "$.bucket",
+                  "--TARGET_BUCKET.$": "$.bucket"
+                }
+              },
+              "Next": "StartCrawler",
+              "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "NotifyFailure"}]
+            },
+            "StartCrawler": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::aws-sdk:glue:startCrawler",
+              "Parameters": {"Name": "${GoldCrawlerName}"},
+              "Next": "NotifySuccess",
+              "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "NotifyFailure"}]
+            },
+            "NotifySuccess": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sns:publish",
+              "Parameters": {
+                "TopicArn": "${PipelineTopicArn}",
+                "Subject": "ETL Pipeline Completed Successfully",
+                "Message": "Medallion ETL pipeline completed successfully. Gold layer is ready for Athena querying."
+              },
+              "End": true
+            },
+            "NotifyFailure": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sns:publish",
+              "Parameters": {
+                "TopicArn": "${PipelineTopicArn}",
+                "Subject": "ETL Pipeline Failed",
+                "Message": "Medallion ETL pipeline failed. Check Step Functions execution and CloudWatch logs."
+              },
+              "End": true
+            }
+          }
+        }
+
+Outputs:
+  DataLakeBucketName:
+    Value: !Ref DataLakeBucket
+  GlueDatabaseName:
+    Value: !Ref GlueDatabase
+  StateMachineArn:
+    Value: !Ref PipelineStateMachine
+  SnsTopicArn:
+    Value: !Ref PipelineTopic

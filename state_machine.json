@@ -1,0 +1,68 @@
+{
+  "Comment": "Serverless Medallion ETL Pipeline",
+  "StartAt": "ValidateRawFile",
+  "States": {
+    "ValidateRawFile": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${DataQualityLambdaArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.validation",
+      "Next": "BronzeToSilver",
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "NotifyFailure" }]
+    },
+    "BronzeToSilver": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${SilverGlueJobName}",
+        "Arguments": {
+          "--SOURCE_BUCKET.$": "$.bucket",
+          "--SOURCE_KEY.$": "$.key",
+          "--TARGET_BUCKET.$": "$.bucket"
+        }
+      },
+      "Next": "SilverToGold"
+    },
+    "SilverToGold": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${GoldGlueJobName}",
+        "Arguments": {
+          "--SOURCE_BUCKET.$": "$.bucket",
+          "--TARGET_BUCKET.$": "$.bucket"
+        }
+      },
+      "Next": "StartCrawler"
+    },
+    "StartCrawler": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:startCrawler",
+      "Parameters": { "Name": "${GoldCrawlerName}" },
+      "Next": "NotifySuccess"
+    },
+    "NotifySuccess": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${PipelineTopicArn}",
+        "Subject": "ETL Pipeline Completed Successfully",
+        "Message": "Medallion ETL pipeline completed successfully."
+      },
+      "End": true
+    },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${PipelineTopicArn}",
+        "Subject": "ETL Pipeline Failed",
+        "Message": "Medallion ETL pipeline failed. Check Step Functions and CloudWatch logs."
+      },
+      "End": true
+    }
+  }
+}
